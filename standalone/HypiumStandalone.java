@@ -6,20 +6,22 @@ import com.huawei.hosscrcpy.api.Size;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JButton;
+import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.JSpinner;
-import javax.swing.JTable;
 import javax.swing.JTextField;
 import javax.swing.SpinnerNumberModel;
 import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 import javax.swing.WindowConstants;
-import javax.swing.table.DefaultTableModel;
-import javax.swing.table.JTableHeader;
+import javax.swing.BorderFactory;
+import javax.swing.BoxLayout;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Dimension;
+import java.awt.FlowLayout;
+import java.awt.Font;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
 import java.awt.Insets;
@@ -28,24 +30,33 @@ import java.awt.event.MouseEvent;
 import java.awt.event.MouseListener;
 import java.awt.event.MouseMotionListener;
 import java.awt.event.MouseWheelEvent;
+import java.awt.event.KeyAdapter;
+import java.awt.event.KeyEvent;
 import java.awt.image.BufferedImage;
 import java.io.IOException;
+import java.io.InputStream;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class HypiumStandalone {
     private static final String DEFAULT_HDC = "C:/Program Files/hdc/hdc.exe";
+    private static final String SCRCPY_RESOURCE = "libscrcpy/libscrcpy_server_unix_6.5-20260313.z.so";
+    private static final String DEVICE_SCRCPY_SERVER = "/data/local/tmp/libscreen_casting.z.so";
 
     public static void main(String[] args) throws Exception {
         configureJavaCppCache();
@@ -60,7 +71,7 @@ public final class HypiumStandalone {
         session.awaitClosed();
     }
 
-    private static void startCapture(Options options, StatusSink statusSink) throws Exception {
+    private static void startCapture(Options options, StatusSink statusSink, WindowSink windowSink) throws Exception {
         HosRemoteConfig config = new HosRemoteConfig(options.sn);
         config.setHdcPath(options.hdcPath);
         config.setScale(options.scale);
@@ -69,56 +80,114 @@ public final class HypiumStandalone {
         config.setIFrameInterval(options.iframeInterval);
         report(statusSink, "[INFO] Capture params: " + config.getParams());
 
-        HosRemoteDevice device = new HosRemoteDevice(config);
-        MirrorWindow window = new MirrorWindow(device, options);
+        MirrorWindow window = new MirrorWindow(new HosRemoteDevice(config), options);
+        if (windowSink != null) {
+            windowSink.setWindow(window);
+        }
         AtomicLong chunks = new AtomicLong();
         AtomicLong bytes = new AtomicLong();
 
         cleanupUitestState(options.hdcPath);
-
-        report(statusSink, "[1/3] Starting HosRemoteDevice capture...");
-        device.startCaptureScreen(new ScreenCapCallback() {
-            @Override
-            public void onReady() {
-                report(statusSink, "[2/3] Device stream is ready.");
-            }
-
-            @Override
-            public void onData(ByteBuffer buffer) {
-                byte[] data = new byte[buffer.remaining()];
-                buffer.get(data);
-                if (data.length > 0) {
-                    long chunkIndex = chunks.incrementAndGet();
-                    long totalBytes = bytes.addAndGet(data.length);
-                    if (chunkIndex <= 5) {
-                        System.out.printf(
-                                "[H264] chunk=%d bytes=%d total=%d first=%s%n",
-                                chunkIndex,
-                                data.length,
-                                totalBytes,
-                                firstBytes(data)
-                        );
-                    }
-                    window.decode(data);
-                }
-            }
-
-            @Override
-            public void onException(Throwable throwable) {
-                throwable.printStackTrace(System.err);
-                report(statusSink, "[ERROR] " + throwable.getMessage());
-                window.close();
-            }
-        });
-
+        ensureScrcpyServer(options);
         report(statusSink, "[3/3] Opening standalone mirror window...");
         window.open();
-        window.awaitClosed();
+        int attempt = 1;
         try {
-            device.stopCaptureScreen();
-        } catch (Throwable ignored) {
+            while (window.isOpen() && !Thread.currentThread().isInterrupted()) {
+                HosRemoteDevice device = new HosRemoteDevice(config);
+                window.setInputEnabled(false);
+                window.setDevice(device);
+                CountDownLatch streamEnded = new CountDownLatch(1);
+                AtomicBoolean streamReady = new AtomicBoolean(false);
+
+                report(statusSink, "[1/3] Starting HosRemoteDevice capture..." + (attempt > 1 ? " reconnect #" + attempt : ""));
+                device.startCaptureScreen(new ScreenCapCallback() {
+                    @Override
+                    public void onReady() {
+                        streamReady.set(true);
+                        window.setInputEnabled(true);
+                        report(statusSink, "[2/3] Device stream is ready.");
+                    }
+
+                    @Override
+                    public void onData(ByteBuffer buffer) {
+                        byte[] data = new byte[buffer.remaining()];
+                        buffer.get(data);
+                        if (data.length > 0) {
+                            long chunkIndex = chunks.incrementAndGet();
+                            long totalBytes = bytes.addAndGet(data.length);
+                            if (chunkIndex <= 5) {
+                                System.out.printf(
+                                        "[H264] chunk=%d bytes=%d total=%d first=%s%n",
+                                        chunkIndex,
+                                        data.length,
+                                        totalBytes,
+                                        firstBytes(data)
+                                );
+                            }
+                            window.decode(data);
+                        }
+                    }
+
+                    @Override
+                    public void onException(Throwable throwable) {
+                        throwable.printStackTrace(System.err);
+                        report(statusSink, "[WARN] Video channel closed: " + throwable.getMessage());
+                        window.setInputEnabled(false);
+                        streamEnded.countDown();
+                    }
+                });
+
+                while (window.isOpen() && !Thread.currentThread().isInterrupted()) {
+                    if (streamEnded.await(500, TimeUnit.MILLISECONDS)) {
+                        break;
+                    }
+                }
+
+                window.setInputEnabled(false);
+                try {
+                    device.stopCaptureScreen(false);
+                } catch (Throwable ignored) {
+                }
+
+                if (!window.isOpen() || Thread.currentThread().isInterrupted()) {
+                    break;
+                }
+                report(statusSink, streamReady.get()
+                        ? "[INFO] Reconnecting video stream..."
+                        : "[INFO] Retrying video stream...");
+                Thread.sleep(2500);
+                attempt++;
+            }
+        } finally {
+            window.setInputEnabled(false);
+            if (windowSink != null) {
+                windowSink.setWindow(null);
+            }
+            cleanupUitestState(options.hdcPath);
         }
-        cleanupUitestState(options.hdcPath);
+    }
+
+    private static void ensureScrcpyServer(Options options) throws IOException, InterruptedException {
+        Path cacheDir = Path.of("standalone", ".hypium-cache").toAbsolutePath();
+        Files.createDirectories(cacheDir);
+        Path localServer = cacheDir.resolve("libscreen_casting.z.so");
+        try (InputStream input = HypiumStandalone.class.getClassLoader().getResourceAsStream(SCRCPY_RESOURCE)) {
+            if (input == null) {
+                throw new IOException("Missing scrcpy resource: " + SCRCPY_RESOURCE);
+            }
+            Files.copy(input, localServer, StandardCopyOption.REPLACE_EXISTING);
+        }
+        List<String> output = runCommand(
+                options.hdcPath,
+                "-t",
+                options.sn,
+                "file",
+                "send",
+                localServer.toString(),
+                DEVICE_SCRCPY_SERVER
+        );
+        System.out.println("[INFO] Installed scrcpy server: " + String.join(" ", output));
     }
 
     private static void report(StatusSink statusSink, String message) {
@@ -130,6 +199,10 @@ public final class HypiumStandalone {
 
     private interface StatusSink {
         void setStatus(String message);
+    }
+
+    private interface WindowSink {
+        void setWindow(MirrorWindow window);
     }
 
     private static void configureJavaCppCache() throws IOException {
@@ -211,6 +284,7 @@ public final class HypiumStandalone {
         private final Runnable onClosed;
         private final CountDownLatch closed = new CountDownLatch(1);
         private volatile Thread worker;
+        private volatile MirrorWindow window;
 
         Session(Options options, StatusSink statusSink, Runnable onClosed) {
             this.options = options;
@@ -221,7 +295,7 @@ public final class HypiumStandalone {
         void start() {
             worker = new Thread(() -> {
                 try {
-                    startCapture(options, statusSink);
+                    startCapture(options, statusSink, activeWindow -> window = activeWindow);
                 } catch (Throwable exc) {
                     exc.printStackTrace(System.err);
                     report(statusSink, "[ERROR] " + exc.getMessage());
@@ -239,6 +313,10 @@ public final class HypiumStandalone {
         }
 
         void stop() {
+            MirrorWindow activeWindow = window;
+            if (activeWindow != null) {
+                activeWindow.close();
+            }
             cleanupUitestState(options.hdcPath);
             Thread current = worker;
             if (current != null) {
@@ -254,8 +332,8 @@ public final class HypiumStandalone {
     private static final class ControlWindow {
         private final JFrame frame = new JFrame("Hypium Mirror");
         private final JTextField hdcPath = new JTextField(resolveDefaultHdc(), 36);
-        private final DeviceTableModel deviceModel = new DeviceTableModel();
-        private final JTable devices = new JTable(deviceModel);
+        private final JPanel deviceCards = new JPanel();
+        private final List<DeviceInfo> devices = new ArrayList<>();
         private final JSpinner scale = new JSpinner(new SpinnerNumberModel(1, 1, 4, 1));
         private final JSpinner frameRate = new JSpinner(new SpinnerNumberModel(120, 1, 120, 1));
         private final JSpinner bitRate = new JSpinner(new SpinnerNumberModel(30, 1, 200, 1));
@@ -266,6 +344,7 @@ public final class HypiumStandalone {
         private final JSpinner deviceHeight = new JSpinner(new SpinnerNumberModel(2120, 0, 10000, 1));
         private final JLabel status = new JLabel("Ready");
         private final JButton refresh = new JButton("刷新设备");
+        private final JButton wireless = new JButton("无线连接");
         private final JButton connect = new JButton("连接");
         private final JButton disconnect = new JButton("断开");
         private final ExecutorService uiExecutor = Executors.newSingleThreadExecutor(runnable -> {
@@ -274,67 +353,213 @@ public final class HypiumStandalone {
             return thread;
         });
         private volatile Session session;
+        private String selectedSn = "";
+        private boolean closingControlWindow = false;
 
         void open() {
-            configureDeviceTable();
+            configureDeviceCards();
             disconnect.setEnabled(false);
+            styleButton(refresh, false);
+            styleButton(wireless, false);
+            styleButton(connect, true);
+            styleButton(disconnect, false);
             refresh.addActionListener(event -> refreshDevices());
+            wireless.addActionListener(event -> connectWireless());
             connect.addActionListener(event -> connect());
             disconnect.addActionListener(event -> disconnect());
 
-            JPanel panel = new JPanel(new GridBagLayout());
-            panel.setBorder(javax.swing.BorderFactory.createEmptyBorder(12, 12, 12, 12));
-            int row = 0;
-            row = addRow(panel, row, "HDC", hdcPath, refresh);
-            row = addDeviceTable(panel, row);
-            row = addRow(panel, row, "Scale", scale, null);
-            row = addRow(panel, row, "帧率", frameRate, null);
-            row = addRow(panel, row, "码率(M)", bitRate, null);
-            row = addRow(panel, row, "I帧间隔", iframeInterval, null);
-            row = addRow(panel, row, "显示宽度", maxWidth, null);
-            row = addRow(panel, row, "滚轮速度", wheelSpeed, null);
-            row = addRow(panel, row, "设备宽", deviceWidth, null);
-            row = addRow(panel, row, "设备高", deviceHeight, null);
-
-            JPanel actions = new JPanel();
-            actions.add(connect);
-            actions.add(disconnect);
-            GridBagConstraints constraints = constraints(0, row);
-            constraints.gridwidth = 3;
-            panel.add(actions, constraints);
+            JPanel root = new JPanel(new BorderLayout(0, 16));
+            root.setBackground(new Color(245, 247, 250));
+            root.setBorder(BorderFactory.createEmptyBorder(18, 22, 16, 22));
+            root.add(createHeader(), BorderLayout.NORTH);
+            root.add(createContent(), BorderLayout.CENTER);
 
             frame.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
-            frame.add(panel, BorderLayout.CENTER);
-            frame.add(status, BorderLayout.SOUTH);
+            frame.add(root, BorderLayout.CENTER);
+            frame.add(createStatusBar(), BorderLayout.SOUTH);
             frame.addWindowListener(new java.awt.event.WindowAdapter() {
                 @Override
+                public void windowClosing(java.awt.event.WindowEvent event) {
+                    closingControlWindow = true;
+                }
+
+                @Override
                 public void windowClosed(java.awt.event.WindowEvent event) {
+                    closingControlWindow = true;
                     disconnect();
                     uiExecutor.shutdownNow();
                 }
             });
-            frame.pack();
+            frame.setMinimumSize(new Dimension(980, 640));
+            frame.setSize(new Dimension(1080, 700));
             frame.setLocationRelativeTo(null);
             frame.setVisible(true);
             refreshDevices();
         }
 
-        private void configureDeviceTable() {
-            devices.setRowHeight(28);
-            devices.setShowGrid(true);
-            devices.setGridColor(new Color(42, 45, 48));
-            devices.setBackground(new Color(25, 27, 29));
-            devices.setForeground(Color.WHITE);
-            devices.setSelectionBackground(new Color(47, 49, 54));
-            devices.setSelectionForeground(Color.WHITE);
-            JTableHeader header = devices.getTableHeader();
-            header.setBackground(new Color(25, 27, 29));
-            header.setForeground(Color.WHITE);
-            devices.getColumnModel().getColumn(0).setPreferredWidth(44);
-            devices.getColumnModel().getColumn(1).setPreferredWidth(170);
-            devices.getColumnModel().getColumn(2).setPreferredWidth(120);
-            devices.getColumnModel().getColumn(3).setPreferredWidth(120);
-            devices.getColumnModel().getColumn(4).setPreferredWidth(120);
+        private void configureDeviceCards() {
+            deviceCards.setLayout(new BoxLayout(deviceCards, BoxLayout.Y_AXIS));
+            deviceCards.setBackground(new Color(245, 247, 250));
+        }
+
+        private JPanel createHeader() {
+            JPanel header = new JPanel(new BorderLayout(16, 0));
+            header.setOpaque(false);
+
+            JLabel icon = new JLabel("▯");
+            icon.setOpaque(true);
+            icon.setBackground(new Color(16, 153, 86));
+            icon.setForeground(Color.WHITE);
+            icon.setHorizontalAlignment(JLabel.CENTER);
+            icon.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 24));
+            icon.setPreferredSize(new Dimension(44, 44));
+
+            JPanel titleBlock = new JPanel(new GridBagLayout());
+            titleBlock.setOpaque(false);
+            addHeaderText(titleBlock, "设备投屏", 0, true);
+            addHeaderText(titleBlock, "HarmonyOS 实时镜像与控制", 1, false);
+
+            JPanel left = new JPanel(new FlowLayout(FlowLayout.LEFT, 12, 0));
+            left.setOpaque(false);
+            left.add(icon);
+            left.add(titleBlock);
+            header.add(left, BorderLayout.WEST);
+
+            JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 10, 4));
+            actions.setOpaque(false);
+            actions.add(wireless);
+            actions.add(refresh);
+            header.add(actions, BorderLayout.EAST);
+            return header;
+        }
+
+        private void addHeaderText(JPanel panel, String text, int row, boolean title) {
+            JLabel label = new JLabel(text);
+            label.setFont(label.getFont().deriveFont(title ? Font.BOLD : Font.PLAIN, title ? 22.0f : 12.0f));
+            label.setForeground(title ? new Color(18, 24, 38) : new Color(105, 114, 128));
+            GridBagConstraints constraints = constraints(0, row);
+            constraints.insets = new Insets(row == 0 ? 0 : 3, 0, 0, 0);
+            panel.add(label, constraints);
+        }
+
+        private JPanel createContent() {
+            JPanel content = new JPanel(new BorderLayout(18, 0));
+            content.setOpaque(false);
+            content.add(createDeviceSection(), BorderLayout.CENTER);
+            content.add(createSettingsSection(), BorderLayout.EAST);
+            return content;
+        }
+
+        private JPanel createDeviceSection() {
+            JPanel section = cardPanel(new BorderLayout(0, 14));
+            section.setPreferredSize(new Dimension(680, 520));
+
+            JPanel title = new JPanel(new BorderLayout());
+            title.setOpaque(false);
+            JLabel heading = new JLabel("设备列表");
+            heading.setFont(heading.getFont().deriveFont(Font.BOLD, 16.0f));
+            heading.setForeground(new Color(18, 24, 38));
+            title.add(heading, BorderLayout.WEST);
+            section.add(title, BorderLayout.NORTH);
+
+            JScrollPane scrollPane = new JScrollPane(deviceCards);
+            scrollPane.setBorder(BorderFactory.createEmptyBorder());
+            scrollPane.getViewport().setBackground(new Color(245, 247, 250));
+            section.add(scrollPane, BorderLayout.CENTER);
+            return section;
+        }
+
+        private JPanel createSettingsSection() {
+            JPanel section = cardPanel(new GridBagLayout());
+            section.setPreferredSize(new Dimension(310, 520));
+            int row = 0;
+            row = addSectionTitle(section, row, "投屏配置");
+            row = addSettingRow(section, row, "HDC", hdcPath);
+            row = addSettingRow(section, row, "Scale", scale);
+            row = addSettingRow(section, row, "帧率", frameRate);
+            row = addSettingRow(section, row, "码率(M)", bitRate);
+            row = addSettingRow(section, row, "I帧间隔", iframeInterval);
+            row = addSettingRow(section, row, "显示宽度", maxWidth);
+            row = addSettingRow(section, row, "滚轮速度", wheelSpeed);
+            row = addSettingRow(section, row, "设备宽", deviceWidth);
+            row = addSettingRow(section, row, "设备高", deviceHeight);
+
+            JPanel actions = new JPanel(new GridBagLayout());
+            actions.setOpaque(false);
+            GridBagConstraints connectConstraints = constraints(0, 0);
+            connectConstraints.fill = GridBagConstraints.HORIZONTAL;
+            connectConstraints.weightx = 1.0;
+            actions.add(connect, connectConstraints);
+            GridBagConstraints disconnectConstraints = constraints(0, 1);
+            disconnectConstraints.fill = GridBagConstraints.HORIZONTAL;
+            disconnectConstraints.weightx = 1.0;
+            actions.add(disconnect, disconnectConstraints);
+
+            GridBagConstraints actionConstraints = constraints(0, row);
+            actionConstraints.fill = GridBagConstraints.HORIZONTAL;
+            actionConstraints.weightx = 1.0;
+            actionConstraints.insets = new Insets(18, 0, 0, 0);
+            section.add(actions, actionConstraints);
+            return section;
+        }
+
+        private JPanel createStatusBar() {
+            JPanel bar = new JPanel(new BorderLayout());
+            bar.setBackground(Color.WHITE);
+            bar.setBorder(BorderFactory.createCompoundBorder(
+                    BorderFactory.createMatteBorder(1, 0, 0, 0, new Color(228, 231, 236)),
+                    BorderFactory.createEmptyBorder(8, 22, 8, 22)
+            ));
+            status.setForeground(new Color(87, 97, 114));
+            bar.add(status, BorderLayout.WEST);
+            return bar;
+        }
+
+        private JPanel cardPanel(java.awt.LayoutManager layout) {
+            JPanel panel = new JPanel(layout);
+            panel.setBackground(Color.WHITE);
+            panel.setBorder(BorderFactory.createCompoundBorder(
+                    BorderFactory.createLineBorder(new Color(224, 228, 234)),
+                    BorderFactory.createEmptyBorder(18, 20, 18, 20)
+            ));
+            return panel;
+        }
+
+        private int addSectionTitle(JPanel panel, int row, String text) {
+            JLabel label = new JLabel(text);
+            label.setFont(label.getFont().deriveFont(Font.BOLD, 16.0f));
+            label.setForeground(new Color(18, 24, 38));
+            GridBagConstraints constraints = constraints(0, row);
+            constraints.fill = GridBagConstraints.HORIZONTAL;
+            constraints.weightx = 1.0;
+            constraints.insets = new Insets(0, 0, 12, 0);
+            panel.add(label, constraints);
+            return row + 1;
+        }
+
+        private int addSettingRow(JPanel panel, int row, String labelText, java.awt.Component value) {
+            JLabel label = new JLabel(labelText);
+            label.setForeground(new Color(85, 94, 110));
+            GridBagConstraints labelConstraints = constraints(0, row);
+            labelConstraints.insets = new Insets(7, 0, 3, 0);
+            labelConstraints.fill = GridBagConstraints.HORIZONTAL;
+            labelConstraints.weightx = 1.0;
+            panel.add(label, labelConstraints);
+
+            GridBagConstraints valueConstraints = constraints(0, row + 1);
+            valueConstraints.insets = new Insets(0, 0, 7, 0);
+            valueConstraints.fill = GridBagConstraints.HORIZONTAL;
+            valueConstraints.weightx = 1.0;
+            panel.add(value, valueConstraints);
+            return row + 2;
+        }
+
+        private void styleButton(JButton button, boolean primary) {
+            button.setFocusPainted(false);
+            button.setFont(button.getFont().deriveFont(Font.BOLD, 12.0f));
+            button.setBorder(BorderFactory.createEmptyBorder(8, 14, 8, 14));
+            button.setBackground(primary ? new Color(22, 102, 255) : new Color(239, 242, 246));
+            button.setForeground(primary ? Color.WHITE : new Color(34, 43, 57));
         }
 
         private int addRow(JPanel panel, int row, String label, java.awt.Component value, java.awt.Component extra) {
@@ -349,9 +574,10 @@ public final class HypiumStandalone {
             return row + 1;
         }
 
-        private int addDeviceTable(JPanel panel, int row) {
-            JScrollPane scrollPane = new JScrollPane(devices);
-            scrollPane.setPreferredSize(new Dimension(640, 104));
+        private int addDeviceCards(JPanel panel, int row) {
+            JScrollPane scrollPane = new JScrollPane(deviceCards);
+            scrollPane.setBorder(BorderFactory.createEmptyBorder());
+            scrollPane.setPreferredSize(new Dimension(760, 180));
             GridBagConstraints constraints = constraints(0, row);
             constraints.gridwidth = 3;
             constraints.fill = GridBagConstraints.BOTH;
@@ -374,9 +600,9 @@ public final class HypiumStandalone {
             refresh.setEnabled(false);
             uiExecutor.execute(() -> {
                 try {
-                    List<String> targets = listTargets(currentHdcPath());
+                    List<DeviceInfo> targets = listTargetInfos(currentHdcPath());
                     SwingUtilities.invokeLater(() -> {
-                        deviceModel.setDevices(targets);
+                        setDeviceInfos(targets);
                         if (targets.isEmpty()) {
                             setStatus("No HDC device found");
                         } else {
@@ -389,6 +615,149 @@ public final class HypiumStandalone {
                     SwingUtilities.invokeLater(() -> refresh.setEnabled(true));
                 }
             });
+        }
+
+        private void connectWireless() {
+            String target = JOptionPane.showInputDialog(
+                    frame,
+                    "输入无线设备地址，例如 192.168.2.19:8710",
+                    "无线连接",
+                    JOptionPane.PLAIN_MESSAGE
+            );
+            if (target == null || target.trim().isEmpty()) {
+                return;
+            }
+            String address = target.trim();
+            setStatus("Connecting " + address + " ...");
+            wireless.setEnabled(false);
+            uiExecutor.execute(() -> {
+                try {
+                    List<String> output = runCommand(currentHdcPath(), "tconn", address);
+                    SwingUtilities.invokeLater(() -> {
+                        setStatus(String.join(" ", output));
+                        refreshDevices();
+                    });
+                } catch (Exception exc) {
+                    SwingUtilities.invokeLater(() -> setStatus("Wireless connect failed: " + exc.getMessage()));
+                } finally {
+                    SwingUtilities.invokeLater(() -> wireless.setEnabled(true));
+                }
+            });
+        }
+
+        private void setDeviceInfos(List<DeviceInfo> infos) {
+            devices.clear();
+            devices.addAll(infos);
+            if (infos.isEmpty()) {
+                selectedSn = "";
+            } else if (selectedSn.isBlank() || infos.stream().noneMatch(info -> info.sn.equals(selectedSn))) {
+                selectedSn = infos.get(0).sn;
+            }
+            renderDeviceCards();
+        }
+
+        private void renderDeviceCards() {
+            deviceCards.removeAll();
+            for (int i = 0; i < devices.size(); i++) {
+                DeviceInfo info = devices.get(i);
+                deviceCards.add(createDeviceCard(info));
+                if (i + 1 < devices.size()) {
+                    deviceCards.add(javax.swing.Box.createVerticalStrut(12));
+                }
+            }
+            deviceCards.revalidate();
+            deviceCards.repaint();
+        }
+
+        private JPanel createDeviceCard(DeviceInfo info) {
+            boolean selected = info.sn.equals(selectedSn);
+            JPanel card = new JPanel(new BorderLayout(12, 0));
+            card.setBackground(Color.WHITE);
+            card.setBorder(BorderFactory.createCompoundBorder(
+                    BorderFactory.createMatteBorder(0, 0, 1, 0, selected ? new Color(22, 102, 255) : new Color(230, 234, 240)),
+                    BorderFactory.createEmptyBorder(12, 14, 12, 14)
+            ));
+            card.setMaximumSize(new Dimension(Integer.MAX_VALUE, 76));
+            card.setAlignmentX(java.awt.Component.LEFT_ALIGNMENT);
+
+            JLabel icon = new JLabel("▯", JLabel.CENTER);
+            icon.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 22));
+            icon.setForeground(new Color(0, 102, 255));
+            icon.setPreferredSize(new Dimension(42, 42));
+            icon.setOpaque(true);
+            icon.setBackground(new Color(235, 250, 246));
+            card.add(icon, BorderLayout.WEST);
+
+            JPanel details = new JPanel(new GridBagLayout());
+            details.setOpaque(false);
+            addListCell(details, 0, info.displayName(), info.sn, 170);
+            addListCell(details, 1, info.type, "连接方式", 90);
+            addListCell(details, 2, info.statusText(), "设备状态", 90);
+            addListCell(details, 3, intValue(deviceWidth) + " × " + intValue(deviceHeight), "分辨率", 120);
+            addListCell(details, 4, info.deviceNo, "设备编号", 90);
+            card.add(details, BorderLayout.CENTER);
+
+            boolean activeSession = session != null;
+            boolean activeDevice = activeSession && info.sn.equals(selectedSn);
+            JButton start = new JButton(activeDevice ? "投屏中" : "开始投屏");
+            start.setEnabled(!activeSession);
+            styleButton(start, true);
+            start.setPreferredSize(new Dimension(92, 38));
+            start.addActionListener(event -> {
+                selectedSn = info.sn;
+                renderDeviceCards();
+                connect();
+            });
+            card.add(start, BorderLayout.EAST);
+
+            MouseAdapter selector = new MouseAdapter() {
+                @Override
+                public void mouseClicked(MouseEvent event) {
+                    selectedSn = info.sn;
+                    renderDeviceCards();
+                }
+            };
+            card.addMouseListener(selector);
+            icon.addMouseListener(selector);
+            details.addMouseListener(selector);
+            return card;
+        }
+
+        private void addListCell(JPanel panel, int column, String main, String sub, int width) {
+            JPanel cell = new JPanel(new GridBagLayout());
+            cell.setOpaque(false);
+            cell.setPreferredSize(new Dimension(width, 44));
+
+            JLabel mainLabel = new JLabel(main);
+            mainLabel.setFont(mainLabel.getFont().deriveFont(Font.BOLD, 13.0f));
+            mainLabel.setForeground(new Color(18, 24, 38));
+            GridBagConstraints mainConstraints = constraints(0, 0);
+            mainConstraints.insets = new Insets(0, 0, 2, 0);
+            mainConstraints.anchor = GridBagConstraints.WEST;
+            cell.add(mainLabel, mainConstraints);
+
+            JLabel subLabel = new JLabel(sub);
+            subLabel.setFont(subLabel.getFont().deriveFont(Font.PLAIN, 11.0f));
+            subLabel.setForeground(new Color(105, 114, 128));
+            GridBagConstraints subConstraints = constraints(0, 1);
+            subConstraints.anchor = GridBagConstraints.WEST;
+            cell.add(subLabel, subConstraints);
+
+            GridBagConstraints cellConstraints = constraints(column, 0);
+            cellConstraints.insets = new Insets(0, 0, 0, 18);
+            panel.add(cell, cellConstraints);
+        }
+
+        private void addDetail(JPanel panel, int x, int y, String text, boolean title) {
+            JLabel label = new JLabel(text);
+            label.setFont(label.getFont().deriveFont(title ? Font.BOLD : Font.PLAIN, title ? 16.0f : 12.0f));
+            GridBagConstraints constraints = constraints(x, y);
+            constraints.insets = new Insets(4, 8, 4, 28);
+            panel.add(label, constraints);
+        }
+
+        private String badge(String text) {
+            return "  " + text + "  ";
         }
 
         private void connect() {
@@ -417,6 +786,8 @@ public final class HypiumStandalone {
                     this::onSessionClosed
             );
             session.start();
+            frame.setState(JFrame.ICONIFIED);
+            renderDeviceCards();
         }
 
         private void disconnect() {
@@ -428,12 +799,27 @@ public final class HypiumStandalone {
             connect.setEnabled(true);
             disconnect.setEnabled(false);
             setStatus("Disconnected");
+            if (!closingControlWindow) {
+                restoreControlWindow();
+            }
+            renderDeviceCards();
         }
 
         private void onSessionClosed() {
             session = null;
             connect.setEnabled(true);
             disconnect.setEnabled(false);
+            if (!closingControlWindow) {
+                restoreControlWindow();
+            }
+            renderDeviceCards();
+        }
+
+        private void restoreControlWindow() {
+            frame.setVisible(true);
+            frame.setState(JFrame.NORMAL);
+            frame.toFront();
+            frame.requestFocus();
         }
 
         private String currentHdcPath() {
@@ -442,7 +828,7 @@ public final class HypiumStandalone {
         }
 
         private String selectedDevice() {
-            return deviceModel.selectedSn();
+            return selectedSn;
         }
 
         private int intValue(JSpinner spinner) {
@@ -461,9 +847,9 @@ public final class HypiumStandalone {
             return Files.isRegularFile(Path.of(DEFAULT_HDC)) ? DEFAULT_HDC : "hdc";
         }
 
-        private static List<String> listTargets(String hdcPath) throws IOException, InterruptedException {
-            List<String> lines = runCommand(hdcPath, "list", "targets");
-            List<String> targets = new ArrayList<>();
+        private static List<DeviceInfo> listTargetInfos(String hdcPath) throws IOException, InterruptedException {
+            List<String> lines = runCommand(hdcPath, "list", "targets", "-v");
+            List<DeviceInfo> targets = new ArrayList<>();
             for (String line : lines) {
                 String value = line.trim();
                 if (value.isEmpty()
@@ -471,59 +857,54 @@ public final class HypiumStandalone {
                         || value.toLowerCase().contains("target")) {
                     continue;
                 }
-                targets.add(value.split("\\s+")[0]);
+                String[] parts = value.split("\\s+");
+                if (parts.length < 1) {
+                    continue;
+                }
+                String type = parts.length > 1 ? parts[1] : "HDC";
+                if ("UART".equalsIgnoreCase(type)) {
+                    continue;
+                }
+                String status = parts.length > 2 ? parts[2] : "OK";
+                if (!isUsableDeviceStatus(status)) {
+                    continue;
+                }
+                targets.add(new DeviceInfo(parts[0], type, status, "dev" + (targets.size() + 1)));
             }
             return targets;
         }
+
+        private static boolean isUsableDeviceStatus(String status) {
+            return "Connected".equalsIgnoreCase(status)
+                    || "OK".equalsIgnoreCase(status)
+                    || "Ready".equalsIgnoreCase(status);
+        }
     }
 
-    private static final class DeviceTableModel extends DefaultTableModel {
-        private static final String[] COLUMNS = {"", "SN号", "设备类型", "设备状态", "设备编号"};
+    private static final class DeviceInfo {
+        final String sn;
+        final String type;
+        final String status;
+        final String deviceNo;
 
-        DeviceTableModel() {
-            super(COLUMNS, 0);
+        DeviceInfo(String sn, String type, String status, String deviceNo) {
+            this.sn = sn;
+            this.type = type;
+            this.status = status;
+            this.deviceNo = deviceNo;
         }
 
-        void setDevices(List<String> sns) {
-            setRowCount(0);
-            for (int i = 0; i < sns.size(); i++) {
-                addRow(new Object[]{i == 0, sns.get(i), "HDC", "OK", "dev" + (i + 1)});
-            }
+        String displayName() {
+            return "Harmony 设备";
         }
 
-        String selectedSn() {
-            for (int row = 0; row < getRowCount(); row++) {
-                if (Boolean.TRUE.equals(getValueAt(row, 0))) {
-                    return String.valueOf(getValueAt(row, 1));
-                }
-            }
-            return "";
-        }
-
-        @Override
-        public boolean isCellEditable(int row, int column) {
-            return column == 0;
-        }
-
-        @Override
-        public Class<?> getColumnClass(int columnIndex) {
-            return columnIndex == 0 ? Boolean.class : String.class;
-        }
-
-        @Override
-        public void setValueAt(Object value, int row, int column) {
-            if (column == 0 && Boolean.TRUE.equals(value)) {
-                for (int i = 0; i < getRowCount(); i++) {
-                    super.setValueAt(i == row, i, 0);
-                }
-                return;
-            }
-            super.setValueAt(value, row, column);
+        String statusText() {
+            return "Connected".equalsIgnoreCase(status) ? "OK" : status;
         }
     }
 
     private static final class MirrorWindow {
-        private final HosRemoteDevice device;
+        private volatile HosRemoteDevice device;
         private final Options options;
         private final JFrame frame = new JFrame("Hypium Standalone Mirror");
         private final JLabel label;
@@ -543,7 +924,10 @@ public final class HypiumStandalone {
         private volatile int cachedDeviceHeight;
         private boolean frameSized = false;
         private volatile boolean open = true;
+        private volatile boolean inputEnabled = false;
         private final AtomicLong decodedFrames = new AtomicLong();
+        private HosRemoteDevice gestureDevice;
+        private boolean nativeGestureActive;
 
         MirrorWindow(HosRemoteDevice device, Options options) throws ReflectiveOperationException {
             this.device = device;
@@ -559,6 +943,7 @@ public final class HypiumStandalone {
             this.cachedDeviceWidth = options.deviceWidth;
             this.cachedDeviceHeight = options.deviceHeight;
             removePluginMouseHandlers();
+            label.setFocusable(true);
             frame.setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
             frame.setLayout(new BorderLayout());
             frame.add(label, BorderLayout.CENTER);
@@ -572,23 +957,21 @@ public final class HypiumStandalone {
             MouseAdapter mouse = new MouseAdapter() {
                 @Override
                 public void mousePressed(MouseEvent event) {
+                    label.requestFocusInWindow();
                     int[] point = mapPoint(event.getX(), event.getY());
-                    submitInput(() -> device.onTouchDown(point[0], point[1]));
+                    submitInput(() -> touchDown(point[0], point[1]));
                 }
 
                 @Override
                 public void mouseDragged(MouseEvent event) {
                     int[] point = mapPoint(event.getX(), event.getY());
-                    submitInput(() -> device.onTouchMove(point[0], point[1]));
+                    submitInput(() -> touchMove(point[0], point[1]));
                 }
 
-            @Override
+                @Override
                 public void mouseReleased(MouseEvent event) {
                     int[] point = mapPoint(event.getX(), event.getY());
-                    submitInput(() -> {
-                        device.onTouchUp(point[0], point[1]);
-                        device.requestIDRFrame();
-                    });
+                    submitInput(() -> touchUp(point[0], point[1]));
                 }
 
                 @Override
@@ -600,17 +983,48 @@ public final class HypiumStandalone {
                     int startY = clamp(point[1] + direction * delta / 2, 0, deviceHeight - 1);
                     int endY = clamp(point[1] - direction * delta / 2, 0, deviceHeight - 1);
                     int x = point[0];
-                    submitInput(() -> {
-                        device.onTouchDown(x, startY);
-                        device.onTouchMove(x, endY);
-                        device.onTouchUp(x, endY);
-                        device.requestIDRFrame();
-                    });
+                    submitInput(() -> wheelSwipe(x, startY, endY));
                 }
             };
             label.addMouseListener(mouse);
             label.addMouseMotionListener(mouse);
             label.addMouseWheelListener(mouse);
+            label.addKeyListener(new KeyAdapter() {
+                @Override
+                public void keyTyped(KeyEvent event) {
+                    if (event.isControlDown() || event.isAltDown() || event.isMetaDown()) {
+                        return;
+                    }
+                    char typed = event.getKeyChar();
+                    if (typed == KeyEvent.CHAR_UNDEFINED || Character.isISOControl(typed)) {
+                        return;
+                    }
+                    submitInput(() -> sendText(String.valueOf(typed)));
+                    event.consume();
+                }
+
+                @Override
+                public void keyPressed(KeyEvent event) {
+                    String keyEvent = keyEventName(event);
+                    if (keyEvent == null) {
+                        return;
+                    }
+                    submitInput(() -> sendKeyEvent(keyEvent));
+                    event.consume();
+                }
+            });
+        }
+
+        void setDevice(HosRemoteDevice device) {
+            this.device = device;
+        }
+
+        void setInputEnabled(boolean inputEnabled) {
+            this.inputEnabled = inputEnabled;
+            if (!inputEnabled) {
+                nativeGestureActive = false;
+                gestureDevice = null;
+            }
         }
 
         void open() {
@@ -623,6 +1037,7 @@ public final class HypiumStandalone {
                 frame.pack();
                 frameSizeTimer.start();
                 frame.setVisible(true);
+                label.requestFocusInWindow();
             });
             if (cachedDeviceWidth <= 0 || cachedDeviceHeight <= 0) {
                 Thread loader = new Thread(() -> {
@@ -642,6 +1057,10 @@ public final class HypiumStandalone {
 
         void awaitClosed() throws InterruptedException {
             closed.await();
+        }
+
+        boolean isOpen() {
+            return open;
         }
 
         void decode(byte[] data) {
@@ -668,6 +1087,16 @@ public final class HypiumStandalone {
             open = false;
             frameSizeTimer.stop();
             inputExecutor.shutdownNow();
+            Runnable disposeFrame = () -> {
+                if (frame.isDisplayable()) {
+                    frame.dispose();
+                }
+            };
+            if (SwingUtilities.isEventDispatchThread()) {
+                disposeFrame.run();
+            } else {
+                SwingUtilities.invokeLater(disposeFrame);
+            }
             try {
                 device.stopCaptureScreen();
             } catch (Throwable ignored) {
@@ -763,11 +1192,141 @@ public final class HypiumStandalone {
         private void submitInput(Runnable action) {
             inputExecutor.execute(() -> {
                 try {
+                    if (!inputEnabled) {
+                        return;
+                    }
                     action.run();
                 } catch (Throwable exc) {
                     System.err.println("[WARN] Input event failed: " + exc.getMessage());
                 }
             });
+        }
+
+        private void touchDown(int x, int y) {
+            if (!inputEnabled) {
+                return;
+            }
+            HosRemoteDevice active = currentDevice();
+            gestureDevice = active;
+            nativeGestureActive = isNativeInputReady(active);
+            if (nativeGestureActive) {
+                active.onTouchDown(x, y);
+                if (!isNativeInputReady(active)) {
+                    setInputEnabled(false);
+                }
+            }
+        }
+
+        private void touchMove(int x, int y) {
+            if (!inputEnabled) {
+                return;
+            }
+            HosRemoteDevice active = currentDevice();
+            if (nativeGestureActive && active == gestureDevice) {
+                active.onTouchMove(x, y);
+                if (!isNativeInputReady(active)) {
+                    setInputEnabled(false);
+                }
+            }
+        }
+
+        private void touchUp(int x, int y) {
+            if (!inputEnabled) {
+                return;
+            }
+            HosRemoteDevice active = currentDevice();
+            if (nativeGestureActive && active == gestureDevice) {
+                active.onTouchUp(x, y);
+                active.requestIDRFrame();
+                if (!isNativeInputReady(active)) {
+                    setInputEnabled(false);
+                }
+            }
+            nativeGestureActive = false;
+            gestureDevice = null;
+        }
+
+        private void wheelSwipe(int x, int startY, int endY) {
+            if (!inputEnabled) {
+                return;
+            }
+            HosRemoteDevice active = currentDevice();
+            if (isNativeInputReady(active)) {
+                active.onTouchDown(x, startY);
+                active.onTouchMove(x, endY);
+                active.onTouchUp(x, endY);
+                active.requestIDRFrame();
+                if (isNativeInputReady(active)) {
+                    return;
+                }
+            }
+            setInputEnabled(false);
+        }
+
+        private HosRemoteDevice currentDevice() {
+            return device;
+        }
+
+        private boolean isNativeInputReady(HosRemoteDevice active) {
+            if (active == null) {
+                return false;
+            }
+            try {
+                Field serverField = HosRemoteDevice.class.getDeclaredField("H");
+                serverField.setAccessible(true);
+                Object server = serverField.get(active);
+                if (server == null) {
+                    return false;
+                }
+                Method readyMethod = server.getClass().getDeclaredMethod("b");
+                readyMethod.setAccessible(true);
+                return Boolean.TRUE.equals(readyMethod.invoke(server));
+            } catch (ReflectiveOperationException | RuntimeException exc) {
+                return true;
+            }
+        }
+
+        private void sendText(String text) {
+            try {
+                runDeviceCommand("shell", "uitest", "uiInput", "text", text);
+            } catch (Exception exc) {
+                System.err.println("[WARN] Keyboard text input failed: " + exc.getMessage());
+            }
+        }
+
+        private void sendKeyEvent(String keyEvent) {
+            try {
+                runDeviceCommand("shell", "uitest", "uiInput", "keyEvent", keyEvent);
+            } catch (Exception exc) {
+                System.err.println("[WARN] Keyboard key event failed: " + exc.getMessage());
+            }
+        }
+
+        private void runDeviceCommand(String... args) throws IOException, InterruptedException {
+            List<String> command = new ArrayList<>();
+            command.add("-t");
+            command.add(options.sn);
+            command.addAll(List.of(args));
+            runCommand(options.hdcPath, command.toArray(String[]::new));
+        }
+
+        private String keyEventName(KeyEvent event) {
+            return switch (event.getKeyCode()) {
+                case KeyEvent.VK_ESCAPE -> "Back";
+                case KeyEvent.VK_ENTER -> "2054";
+                case KeyEvent.VK_BACK_SPACE -> "2055";
+                case KeyEvent.VK_TAB -> "2049";
+                case KeyEvent.VK_DELETE -> "2071";
+                case KeyEvent.VK_UP -> "2012";
+                case KeyEvent.VK_DOWN -> "2013";
+                case KeyEvent.VK_LEFT -> "2014";
+                case KeyEvent.VK_RIGHT -> "2015";
+                case KeyEvent.VK_HOME -> "2081";
+                case KeyEvent.VK_END -> "2082";
+                case KeyEvent.VK_PAGE_UP -> "2068";
+                case KeyEvent.VK_PAGE_DOWN -> "2069";
+                default -> null;
+            };
         }
 
         private static int clamp(int value, int min, int max) {
