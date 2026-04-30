@@ -1,16 +1,24 @@
 @echo off
 setlocal
 set "ROOT=%~dp0"
-set "JAVA_HOME=C:\Program Files\Eclipse Adoptium\jdk-21.0.11.10-hotspot\"
-set "JPACKAGE=%JAVA_HOME%\bin\jpackage.exe"
-set "JAR=%JAVA_HOME%\bin\jar.exe"
+set "JPACKAGE="
+set "JAR="
 set "BUILD=%ROOT%build\jpackage-input"
 set "DIST=%ROOT%dist"
 
-if not exist "%JPACKAGE%" (
-  echo [ERROR] jpackage.exe not found: "%JPACKAGE%"
-  echo [ERROR] Android Studio JBR is not a full JDK distribution with jpackage.
-  echo [ERROR] Install or point JAVA_HOME to a full JDK 17+ / 21+ that contains bin\jpackage.exe.
+if defined JAVA_HOME if exist "%JAVA_HOME%\bin\jpackage.exe" set "JPACKAGE=%JAVA_HOME%\bin\jpackage.exe"
+if defined JAVA_HOME if exist "%JAVA_HOME%\bin\jar.exe" set "JAR=%JAVA_HOME%\bin\jar.exe"
+if not defined JPACKAGE for %%I in (jpackage.exe) do set "JPACKAGE=%%~$PATH:I"
+if not defined JAR for %%I in (jar.exe) do set "JAR=%%~$PATH:I"
+
+if not defined JPACKAGE (
+  echo [ERROR] jpackage.exe not found.
+  echo [ERROR] Use a full JDK 17+ / 21+ and set JAVA_HOME or add jpackage to PATH.
+  exit /b 1
+)
+if not defined JAR (
+  echo [ERROR] jar.exe not found.
+  echo [ERROR] Use a full JDK 17+ / 21+ and set JAVA_HOME or add jar to PATH.
   exit /b 1
 )
 

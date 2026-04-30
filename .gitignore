@@ -1,14 +1,17 @@
-# Python-generated files
-__pycache__/
-*.py[oc]
+# Build outputs
 build/
 dist/
-wheels/
-*.egg-info
 
-# Virtual environments
-.venv
-
-# Local runtime/test artifacts
+# Local caches and temp files
+__pycache__/
+*.py[oc]
+*.class
 tmp*/
 demo.h264
+.gitnexus
+.runtime/
+.venv/
+.claude/
+.serena/
+standalone/.hypium-cache/
+standalone/.javacpp-cache/

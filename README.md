@@ -1,280 +1,179 @@
-# Harmony / OpenHarmony H.264 Mirror Demo for Windows
+# Harmony / OpenHarmony Hypium Mirror Standalone (Java)
 
-这是一个 Harmony/OpenHarmony 投屏启动器，当前包含五条链路：
+这是一个面向 Windows 的 Java standalone 投屏项目，用于通过 `hdc` 连接 Harmony / OpenHarmony 设备，并调用 Hypium 扩展能力打开桌面镜像窗口。
 
-- `run_standalone.bat`：基于 DevEco Testing Hypium 插件 jar 的独立 Java 窗口版。
-- `hypium-ui`：DevEco Testing Hypium 视频流模式，Python 窗口显示并支持鼠标点击/拖动。
-- `hypium`：DevEco Testing Hypium 视频流模式，走 gRPC + H.264。
-- `socket`：自定义设备端 socket agent 模式。
-- `screenrecord`：旧系统可能支持的 `screenrecord` 备用模式。
+该项目基于 `DevecoTesting-Hypium` 的 PyCharm 插件实现思路做了 standalone 移植与整理，目标是把原本依赖 IDE/PyCharm 插件环境的能力，收敛为可单独编译、单独运行、便于公开发布的 Java 项目。
 
-PC 端通过 `hdc` 管理设备、做端口转发。`hypium` / `socket` 使用 `ffplay` 播放 H.264，`hypium-ui` 使用 `ffmpeg` 解码后由 Python UI 渲染并捕获鼠标事件。
-独立 Java 版直接复用 `DevecoTesting-Hypium/lib/hosScrcpy-1.0.15-beta.jar` 的 `HosRemoteDevice`、设备端 so 和 UI 输入通道，不依赖 PyCharm 插件运行环境。
+当前仓库的唯一主项目是 Java 版本：
 
----
+- 主入口：`standalone/HypiumStandalone.java`
+- 编译脚本：`compile_standalone.bat`
+- 打包脚本：`build_exe.bat`
 
-## 1. 工具解析
-
-脚本会优先使用项目根目录中的工具：
-
-```text
-hdc.exe
-ffmpeg.exe
-ffplay.exe
-```
-
-如果项目根目录没有对应文件，才会回退到系统 `PATH`。
-
-独立 Java 版固定使用 Android Studio 自带 JBR：
-
-```text
-E:\Program Files\Android\Android Studio\jbr\bin\java.exe
-```
+仓库内保留 `DevecoTesting-Hypium/lib/` 下的依赖 jar，方便外部用户直接拉取后编译。
 
 ---
 
-## 2. Socket 模式
-
-默认运行：
-
-```bat
-run.bat
-```
-
-等价于：
-
-```bat
-python mirror_h264.py --mode socket
-```
-
-默认流程：
+## 目录说明
 
 ```text
-Windows Python
-  resolve hdc / ffplay
-  hdc list targets
-  hdc fport tcp:27183 localabstract:mirror
-  connect 127.0.0.1:27183
-  socket H.264 bytes -> ffplay stdin
-```
+standalone/
+  HypiumStandalone.java
+  com/intellij/...               Java 兼容垫片类
 
-如果已有设备端服务正在监听 `localabstract:mirror`，直接运行即可。
+DevecoTesting-Hypium/lib/
+  *.jar                          编译和运行所需依赖
 
-如果你已经有设备端 agent 文件：
-
-```bat
-python mirror_h264.py --mode socket --agent path\to\mirror_service
-```
-
-脚本会执行：
-
-```text
-hdc file send mirror_service /data/local/tmp/mirror_service
-hdc shell chmod +x /data/local/tmp/mirror_service
-hdc shell /data/local/tmp/mirror_service >/dev/null 2>&1 &
-hdc fport tcp:27183 localabstract:mirror
-```
-
-常用参数：
-
-```bat
-python mirror_h264.py --mode socket --port 27183
-python mirror_h264.py --mode socket --device-socket localabstract:mirror
-python mirror_h264.py --mode socket --skip-forward
-```
-
-如果出现：
-
-```text
-Socket stream ended after 0 bytes
-```
-
-含义是 PC 已连到本地转发端口，但设备端 `localabstract:mirror` 服务没有发送任何 H.264 数据就关闭了。常见原因：
-
-- 没有启动设备端 mirror agent。
-- agent 没有监听 `localabstract:mirror`。
-- agent 启动后立即崩溃或退出。
-
-可用下面命令检查：
-
-```bat
-hdc shell "ps -ef | grep -i mirror"
-hdc shell "cat /proc/net/unix | grep mirror"
+compile_standalone.bat          编译 Java standalone
+build_exe.bat                   用 jpackage 生成 Windows app-image
+inspect_hokit/                  研究/探针代码，不是主程序入口
 ```
 
 ---
 
-## 3. Legacy screenrecord 模式
+## 环境要求
 
-部分系统提供 `screenrecord`，可以继续使用旧链路：
+### 1. JDK
 
-```bat
-python mirror_h264.py --mode screenrecord
-```
+需要完整 JDK 17+ 或 21+，并满足以下任一条件：
 
-当前设备如果返回：
-
-```text
-/bin/sh: screenrecord: inaccessible or not found
-```
-
-说明旧链路不可用，应使用 socket agent 方案。
-
----
-
-## 4. 备用录制脚本
-
-如果设备支持录制到文件，可以运行：
-
-```bat
-fallback_record_then_play.bat
-```
-
-它会使用项目根目录下的 `hdc.exe` 和 `ffplay.exe`，录制 10 秒后拉回本地播放。
-
----
-
-## 5. 后续设备端 agent 要求
-
-设备端服务需要完成：
-
-- 采集屏幕。
-- 硬编 H.264。
-- 输出 Annex-B 格式 NALU：`00 00 00 01` 起始码。
-- 监听 `localabstract:mirror`。
-- 禁 B 帧，低 GOP，低延迟编码。
-
-PC 端只关心 socket 中连续到达的 H.264 bytes，因此设备端 agent 可以独立迭代。
-
----
-
-## 6. DevEco Testing Hypium 视频流模式
-
-Hypium 视频流模式使用 DevEco Testing Hypium 的设备端扩展：
-
-```text
-Windows Python
-  resolve hdc / ffplay
-  hdc list targets
-  hdc shell "uitest start-daemon singleness --extension-name libscreen_casting.z.so ..."
-  hdc fport tcp:27184 localabstract:scrcpy_grpc_socket
-  gRPC /ScrcpyService/onStart
-  ReplyMessage.payload["data"].valBytes -> ffplay stdin
-```
-
-如果设备上已经有 DevEco Testing 推送过的扩展：
-
-```bat
-python mirror_h264.py --mode hypium
-```
-
-如果你有本地扩展文件，可以先推送：
-
-```bat
-python mirror_h264.py --mode hypium --hypium-extension path\to\libscreen_casting.z.so
-```
-
-常用参数：
-
-```bat
-python mirror_h264.py --mode hypium --port 27184
-python mirror_h264.py --mode hypium --hypium-frame-rate 60
-python mirror_h264.py --mode hypium --hypium-bit-rate 12000000
-```
-
-### 坐标输入
-
-当前 `ffplay` 只负责显示，不会把鼠标事件回传给 Python。因此本项目先提供坐标注入：
-
-```bat
-python mirror_h264.py --mode hypium --tap 100 200
-python mirror_h264.py --mode hypium --swipe 100 800 100 200 --swipe-velocity 800
-```
-
-默认情况下，`--tap` / `--swipe` 执行后直接退出。如果需要输入后继续投屏：
-
-```bat
-python mirror_h264.py --mode hypium --tap 100 200 --hypium-stream-after-input
-```
-
-### 鼠标交互 UI
-
-如果需要在投屏窗口里直接点击或拖动，使用 `hypium-ui`：
-
-```bat
-python mirror_h264.py --mode hypium-ui
-```
-
-这个模式会：
-
-```text
-Hypium gRPC H.264 stream -> ffmpeg stdin
-ffmpeg PPM frames -> Python tkinter window
-mouse click / drag -> uitest uiInput click / swipe
-```
-
-坐标映射默认按 `decoded video size * --hypium-scale` 得到设备坐标。例如 Hypium 使用 `--hypium-scale 2` 时，窗口中 `(100, 200)` 会映射到设备 `(200, 400)`：
-
-```bat
-python mirror_h264.py --mode hypium-ui --hypium-scale 2
-```
-
-如果默认映射不符合设备实际分辨率，可以显式指定设备坐标尺寸：
-
-```bat
-python mirror_h264.py --mode hypium-ui --ui-device-size 1080 2400
-```
+- 已设置 `JAVA_HOME`
+- 或 `javac` / `jar` / `jpackage` 已加入 `PATH`
 
 说明：
 
-- 单击窗口会发送 `uitest uiInput click x y`。
-- 按下后拖动再松开会发送 `uitest uiInput swipe from_x from_y to_x to_y velocity`。
-- 这是手动 UI 控制，不做脚本自动化。
+- `compile_standalone.bat` 需要 `javac`
+- `build_exe.bat` 需要 `javac`、`jar`、`jpackage`
+- `jpackage` 需要完整 JDK，JRE 或裁剪版运行时通常不包含它
+
+### 2. 设备工具
+
+运行期需要可用的 `hdc`。你可以：
+
+- 直接把 `hdc.exe` 放在仓库根目录，或
+- 将 `hdc` 加入系统 `PATH`
+
+### 3. 设备侧条件
+
+设备需要：
+
+- 开启调试连接
+- 能被 `hdc list targets` 识别
+- 允许使用 Hypium / uitest 相关能力
 
 ---
 
-## 7. 独立 Java 版
+## 编译
 
-独立 Java 版复用了 Hypium 插件里的 `HosRemoteDevice`，不需要打开 PyCharm：
-
-```bat
-run_standalone.bat
-```
-
-默认设备 SN 是当前测试机：
-
-```text
-3UJ0225318015545
-```
-
-指定设备或参数：
-
-```bat
-run_standalone.bat --sn 3UJ0225318015545
-run_standalone.bat --sn 3UJ0225318015545 --scale 1 --max-width 520
-run_standalone.bat --sn 3UJ0225318015545 --device-width 1080 --device-height 2400
-```
-
-重新编译：
+在仓库根目录执行：
 
 ```bat
 compile_standalone.bat
 ```
 
-实现入口：
+成功后，Java class 会输出到 `standalone/` 对应目录旁。
 
-```text
-standalone/HypiumStandalone.java
+如果失败，优先检查：
+
+1. `JAVA_HOME` 是否指向完整 JDK
+2. `javac` 是否可执行
+3. `DevecoTesting-Hypium/lib/` 是否完整保留
+
+---
+
+## 打包 Windows 可执行目录
+
+在仓库根目录执行：
+
+```bat
+build_exe.bat
 ```
 
-这个模式会：
+该脚本会：
+
+1. 先调用 `compile_standalone.bat`
+2. 生成 `build/jpackage-input/hypium-standalone.jar`
+3. 复制 `DevecoTesting-Hypium/lib/` 到打包输入目录
+4. 使用 `jpackage` 产出 Windows app-image
+
+默认输出位置：
 
 ```text
-HosRemoteDevice.startCaptureScreen()
-  自动推送 agent.so / libscreen_casting.z.so
-  自动创建 scrcpy_grpc_socket / uitest_socket 转发
-  H.264 -> JavaCV FFmpegFrameGrabber -> Swing 窗口
-  鼠标按下/拖动/松开 -> HosRemoteDevice.onTouchDown/onTouchMove/onTouchUp
+dist/HypiumMirror/
 ```
 
-启动和退出时会清理旧的 `uitest start-daemon singleness` 以及 `scrcpy_grpc_socket` / `uitest_socket` 转发，避免重复运行后没有画面。
+最终可执行文件：
+
+```text
+dist/HypiumMirror/HypiumMirror.exe
+```
+
+---
+
+## 运行说明
+
+这个项目走的是 Java + Hypium 扩展链路，大致流程如下：
+
+```text
+Windows Java standalone
+  -> hdc 检测设备
+  -> 清理旧的 uitest / 转发状态
+  -> 推送并确保设备端扩展可用
+  -> 启动 Hypium 扩展
+  -> 建立本地端口转发
+  -> 打开桌面镜像窗口
+```
+
+如果你已经具备：
+
+- 正常可用的 `hdc`
+- 已连接的 Harmony / OpenHarmony 设备
+- 可用的 Hypium 相关依赖环境
+
+那么可以先完成编译，再按你的 Java 启动方式运行 `HypiumStandalone`。
+
+---
+
+## 常见问题
+
+### 1. 找不到 `javac.exe`
+
+说明当前不是完整 JDK 环境。请安装 JDK 17+ / 21+，并设置 `JAVA_HOME` 或配置 `PATH`。
+
+### 2. 找不到 `jpackage.exe`
+
+说明当前 JDK 不完整，或未配置环境变量。`build_exe.bat` 只能在带 `jpackage` 的完整 JDK 上运行。
+
+### 3. 设备不可见
+
+先确认：
+
+```bat
+hdc list targets
+```
+
+能正常看到设备后，再运行 Java standalone。
+
+---
+
+## 关于 `inspect_hokit/`
+
+`inspect_hokit/` 里的内容是研究/探针代码，用于分析或验证相关能力，不是公开发布版的主入口，也不是构建 `HypiumStandalone` 所必需的核心源码。
+
+---
+
+## 当前仓库目标
+
+当前仓库已调整为：
+
+- 仅保留 Java standalone 主项目
+- 保留编译所需 jar 依赖，方便他人直接编译
+- 去除与此前 Python 迁移实验相关的主说明路径
+
+如果你要公开发布到 GitHub，建议优先保留：
+
+- `standalone/`
+- `DevecoTesting-Hypium/lib/`
+- `compile_standalone.bat`
+- `build_exe.bat`
+- 本 README
